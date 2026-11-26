@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import io
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import pandas as pd
+import statsmodels.api as sm
+
+FRENCH = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
+FIVE_FACTOR = "F-F_Research_Data_5_Factors_2x3_CSV.zip"
+MOMENTUM = "F-F_Momentum_Factor_CSV.zip"
+
+CACHE = Path(__file__).resolve().parents[2] / "data" / "raw"
+
+
+def _fetch(archive: str) -> pd.DataFrame:
+    cached = CACHE / archive.replace(".zip", ".csv")
+    if not cached.exists():
+        with urllib.request.urlopen(FRENCH + archive, timeout=60) as r:
+            raw = r.read()
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            CACHE.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(z.read(z.infolist()[0]))
+
+    lines = cached.read_text().splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.strip()[:6].isdigit())
+    rows = []
+    for ln in lines[start:]:
+        token = ln.split(",")[0].strip()
+        if len(token) != 6 or not token.isdigit():
+            break
+        rows.append(ln)
+
+    df = pd.read_csv(io.StringIO("\n".join([lines[start - 1], *rows])))
+    df.columns = ["date", *[c.strip() for c in df.columns[1:]]]
+    df["date"] = pd.to_datetime(df["date"], format="%Y%m") + pd.offsets.MonthEnd(0)
+    return df.set_index("date").astype(float) / 100  # published in percent
+
+
+def load_factors() -> pd.DataFrame:
+    five = _fetch(FIVE_FACTOR)
+    mom = _fetch(MOMENTUM)
+    mom.columns = ["MOM"]
+    return five.join(mom, how="left")
+
+
+def to_month_end(series: pd.Series) -> pd.Series:
+    """CRSP dates a month by its last trading day, Ken French by the calendar month end."""
+    out = series.copy()
+    out.index = pd.DatetimeIndex(out.index) + pd.offsets.MonthEnd(0)
+    if out.index.duplicated().any():
+        raise ValueError("more than one observation in a calendar month")
+    return out
+
+
+def alpha(returns: pd.Series, factors: pd.DataFrame, excess: bool = False) -> pd.Series:
+    cols = ["Mkt-RF", "SMB", "HML", "RMW", "CMA", "MOM"]
+    df = pd.concat([to_month_end(returns).rename("r"), factors[[*cols, "RF"]]], axis=1)
+    df = df.dropna()
+    y = df["r"] - df["RF"] if excess else df["r"]
+    fit = sm.OLS(y, sm.add_constant(df[cols])).fit(cov_type="HAC", cov_kwds={"maxlags": 6})
+    return pd.Series(
+        {
+            "alpha_%_month": 100 * fit.params["const"],
+            "alpha_%_year": 100 * ((1 + fit.params["const"]) ** 12 - 1),
+            "alpha_t": fit.tvalues["const"],
+            **{f"beta_{c}": fit.params[c] for c in cols},
+            "r2": fit.rsquared,
+            "n_months": int(fit.nobs),
+        }
+    )

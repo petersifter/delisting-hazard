@@ -1,0 +1,31 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# data
+data/raw/*
+data/processed/*
+!data/**/.gitkeep
+
+# notebooks (their saved output can contain licensed data)
+*.ipynb
+.ipynb_checkpoints/
+
+# secrets
+.env
+
+# WRDS data (CRSP) is licensed and stays local
+*.parquet
+*.csv
+*.csv.gz
+*.h5
+*.dta
+*.sas7bdat
+*.duckdb

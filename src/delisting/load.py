@@ -1,0 +1,79 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+RAW = Path(__file__).resolve().parents[2] / "data" / "raw"
+
+ISSUER_TYPES = {"ACOR", "CORP"}
+EXCHANGES = {"N", "A", "Q"}
+
+SAMPLE_END = pd.Timestamp("2025-12-31")
+
+
+def _find(pattern: str) -> Path:
+    matches = sorted(RAW.glob(pattern))
+    if not matches:
+        raise FileNotFoundError(f"no file matching {pattern!r} in {RAW}")
+    if len(matches) > 1:
+        raise ValueError(f"{pattern!r} matched several files: {[m.name for m in matches]}")
+    return matches[0]
+
+
+def load_monthly(path: str | Path | None = None) -> pd.DataFrame:
+    path = Path(path) if path else _find("*[Mm]onthly*.csv.gz")
+    df = pd.read_csv(path, low_memory=False)
+    df.columns = df.columns.str.lower()
+    df = df.rename(columns={"mthcaldt": "date", "mthret": "ret", "mthretx": "retx"})
+    df["date"] = pd.to_datetime(df["date"])
+
+    for col in ("ret", "retx", "mthprc", "mthcap", "shrout", "vwretd", "sprtrn"):
+        if col in df:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    before = len(df)
+    df = df[df["issuertype"].isin(ISSUER_TYPES) & df["primaryexch"].isin(EXCHANGES)]
+    df = df[df["date"] <= SAMPLE_END]
+    print(f"universe filter: {before:,} -> {len(df):,} rows ({len(df) - before:,})")
+
+    dupes = df.duplicated(subset=["permno", "date"]).sum()
+    if dupes:
+        print(f"dropping {dupes:,} duplicate (permno, date) rows from distributions")
+        df = df.drop_duplicates(subset=["permno", "date"], keep="first")
+
+    # CRSP stores a bid-ask midpoint as a negative price
+    if "mthprc" in df and (df["mthprc"] < 0).any():
+        df["prc_is_bidask"] = df["mthprc"] < 0
+        df["mthprc"] = df["mthprc"].abs()
+
+    return df.sort_values(["permno", "date"]).reset_index(drop=True)
+
+
+OUTCOMES = {
+    "GDR": "failure",
+    "GLI": "failure",
+    "MER": "merger",
+    "GEX": "moved",
+    "LOS": "censored",
+}
+
+
+def classify_delisting(action: pd.Series) -> pd.Series:
+    return action.fillna("").str.upper().map(OUTCOMES).fillna("unknown")
+
+
+def load_delists(path: str | Path | None = None) -> pd.DataFrame:
+    path = Path(path) if path else _find("*[Dd]elist*.csv.gz")
+    df = pd.read_csv(path, low_memory=False)
+    df.columns = df.columns.str.lower()
+    df["delist_date"] = pd.to_datetime(df["delistingdt"])
+    df["delret"] = pd.to_numeric(df.get("delret"), errors="coerce")
+    df["outcome"] = classify_delisting(df["delactiontype"])
+
+    unmatched = df.loc[df["outcome"] == "unknown", "delactiontype"].unique()
+    if len(unmatched):
+        print(f"unmapped delactiontype values: {list(unmatched)}")
+    print(df["outcome"].value_counts().to_string())
+
+    return df[df["delist_date"] <= SAMPLE_END].sort_values("delist_date")
